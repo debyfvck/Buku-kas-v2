@@ -75,6 +75,10 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
 }) => {
   const [monthRange, setMonthRange] = useState<'all' | '12m'>('all');
   const [selectedMonthKey, setSelectedMonthKey] = useState<string | null>(null);
+  const [expandedCategory, setExpandedCategory] = useState<string | null>(null);
+  const [expandCategoryList, setExpandCategoryList] = useState(false);
+  const [expandedCategoryShowAllItems, setExpandedCategoryShowAllItems] =
+    useState(false);
   const [showAllDays, setShowAllDays] = useState(false);
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
 
@@ -154,6 +158,24 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
       .sort((a, b) => b.amount - a.amount);
   }, [transactions, overallSummary, useOverallSummary]);
 
+  const categoryTransactionsMap = useMemo(() => {
+    const map = new Map<string, TransactionRecord[]>();
+    for (const tx of transactions) {
+      if (tx.type !== 'pengeluaran') continue;
+      const name = tx.category || 'Tanpa Kategori';
+      const list = map.get(name);
+      if (list) {
+        list.push(tx);
+      } else {
+        map.set(name, [tx]);
+      }
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+    }
+    return map;
+  }, [transactions]);
+
   const dailySummary = useMemo<DailyBucket[]>(() => {
     const todayIso = getTodayISO();
     const map = new Map<
@@ -210,7 +232,7 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-5 h-[280px] animate-pulse" />
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 h-[280px] animate-pulse" />
-        <div className="lg:col-span-12 bg-white border border-slate-200 rounded-2xl p-5 h-[200px] animate-pulse" />
+        <div className="lg:col-span-12 bg-white border border-slate-200 rounded-2xl p-5 h-[240px] animate-pulse" />
       </div>
     );
   }
@@ -420,12 +442,34 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
       {/* Right: Full Expense Category Breakdown */}
       <section className={`lg:col-span-5 ${cardBgClass} border rounded-2xl p-4 sm:p-5 flex flex-col min-w-0`}>
         <div className="mb-3">
-          <h2 className="text-base font-semibold text-slate-900">
-            Pengeluaran per Kategori ({categoryBreakdown.length})
-          </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Berdasarkan kategori Kolom A · ketuk kategori untuk menyaring
-          </p>
+          <button
+            type="button"
+            onClick={() => setExpandCategoryList((prev) => !prev)}
+            aria-expanded={expandCategoryList}
+            className="w-full text-left flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 -mx-2 -mt-1 hover:bg-slate-50/90 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A8A] min-h-[40px]"
+          >
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold text-slate-900">
+                Pengeluaran per Kategori ({categoryBreakdown.length})
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Ketuk kategori untuk rincian · ketuk judul untuk{' '}
+                {expandCategoryList ? 'ringkas' : 'perluas daftar'}
+              </p>
+            </div>
+            {categoryBreakdown.length > 0 && (
+              <span className="shrink-0 inline-flex items-center gap-1 text-xs font-medium text-slate-500">
+                <span className="hidden sm:inline">
+                  {expandCategoryList ? 'Ringkas' : 'Semua'}
+                </span>
+                {expandCategoryList ? (
+                  <ChevronUp className="w-4 h-4 text-slate-400" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-slate-400" />
+                )}
+              </span>
+            )}
+          </button>
         </div>
 
         {categoryBreakdown.length === 0 ? (
@@ -433,54 +477,153 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
             Belum ada catatan pengeluaran pada filter ini.
           </div>
         ) : (
-          <div className="space-y-2.5 max-h-[260px] overflow-y-auto pr-1 flex-1">
+          <div
+            className={`space-y-2 pr-1 flex-1 ${
+              expandCategoryList ? '' : 'max-h-[280px] overflow-y-auto'
+            }`}
+          >
             {categoryBreakdown.map((item) => {
               const isSelected = selectedCategory === item.category;
+              const isExpanded = expandedCategory === item.category;
+              const categoryItems =
+                categoryTransactionsMap.get(item.category) || [];
+              const visibleItems = expandedCategoryShowAllItems
+                ? categoryItems
+                : categoryItems.slice(0, 12);
+
               return (
-                <button
+                <div
                   key={item.category}
-                  type="button"
-                  onClick={() => onSelectCategory?.(item.category)}
-                  className={`w-full text-left group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A8A] rounded-xl transition-colors ${
+                  className={`rounded-xl transition-colors ${
                     isSelected
                       ? 'bg-blue-50/80 ring-1 ring-blue-200 px-2.5 py-2'
-                      : 'py-0.5'
+                      : isExpanded
+                        ? 'bg-slate-50/70 ring-1 ring-slate-200/80 px-2.5 py-2'
+                        : 'py-0.5'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 text-xs sm:text-sm mb-1.5">
-                    <div className="min-w-0 flex-1 flex items-center gap-2">
-                      <CategoryIconBadge category={item.category} size="sm" />
-                      <div className="min-w-0 flex-1">
-                        <span
-                          className={`font-medium break-words ${
-                            isSelected
-                              ? 'text-[#1E3A8A] font-semibold'
-                              : 'text-slate-800 group-hover:text-[#1E3A8A]'
-                          }`}
-                        >
-                          {item.category}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExpandedCategoryShowAllItems(false);
+                      setExpandedCategory((prev) =>
+                        prev === item.category ? null : item.category,
+                      );
+                    }}
+                    aria-expanded={isExpanded}
+                    className="w-full text-left group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A8A] rounded-lg py-1 min-h-[40px]"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs sm:text-sm mb-1.5">
+                      <div className="min-w-0 flex-1 flex items-center gap-2">
+                        <CategoryIconBadge category={item.category} size="sm" />
+                        <div className="min-w-0 flex-1">
+                          <span
+                            className={`font-medium break-words ${
+                              isSelected || isExpanded
+                                ? 'text-[#1E3A8A] font-semibold'
+                                : 'text-slate-800 group-hover:text-[#1E3A8A]'
+                            }`}
+                          >
+                            {item.category}
+                          </span>
+                          <span className="text-[11px] text-slate-400 font-mono tabular-nums ml-1.5">
+                            · {item.count}x
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="font-mono tabular-nums text-[11px] text-slate-500">
+                          {item.percentage.toFixed(1)}%
                         </span>
-                        <span className="text-[11px] text-slate-400 font-mono tabular-nums ml-1.5">
-                          · {item.count}x
+                        <span className="font-mono tabular-nums font-semibold text-slate-900 text-xs sm:text-sm">
+                          {formatIDR(item.amount)}
                         </span>
+                        {isExpanded ? (
+                          <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                        )}
                       </div>
                     </div>
-                    <div className="flex items-baseline gap-1.5 shrink-0">
-                      <span className="font-mono tabular-nums text-[11px] text-slate-500">
-                        {item.percentage.toFixed(1)}%
-                      </span>
-                      <span className="font-mono tabular-nums font-semibold text-slate-900 text-xs sm:text-sm">
-                        {formatIDR(item.amount)}
-                      </span>
+                    <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${accentBarClass} transition-all duration-300`}
+                        style={{ width: `${Math.max(item.percentage, 2)}%` }}
+                      />
                     </div>
-                  </div>
-                  <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden">
-                    <div
-                      className={`h-full rounded-full ${accentBarClass} transition-all duration-300`}
-                      style={{ width: `${Math.max(item.percentage, 2)}%` }}
-                    />
-                  </div>
-                </button>
+                  </button>
+
+                  {isExpanded && (
+                    <div className="mt-2 pt-2 border-t border-slate-200/80 space-y-2">
+                      {categoryItems.length === 0 ? (
+                        <p className="text-xs text-slate-500 py-1">
+                          Rincian transaksi kategori ini belum dimuat pada tampilan saat ini.
+                        </p>
+                      ) : (
+                        <>
+                          <div className="divide-y divide-slate-200/70">
+                            {visibleItems.map((tx) => (
+                              <div
+                                key={tx.clientKey || tx.id}
+                                className="py-1.5 flex items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="min-w-0">
+                                  <div className="text-slate-800 font-medium truncate">
+                                    {tx.description || item.category}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                                    {formatDisplayDate(tx.date, tx.rawDate)}
+                                  </div>
+                                </div>
+                                <span className="font-mono tabular-nums font-semibold text-red-700 shrink-0">
+                                  -{formatIDR(tx.amount)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+
+                          {categoryItems.length > 12 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedCategoryShowAllItems((prev) => !prev)
+                              }
+                              className="text-xs font-medium text-[#1E3A8A] hover:underline py-1"
+                            >
+                              {expandedCategoryShowAllItems
+                                ? 'Ringkas rincian (12 terbaru)'
+                                : `Lihat semua (${categoryItems.length} transaksi)`}
+                            </button>
+                          )}
+
+                          {categoryItems.length < item.count && (
+                            <p className="text-[11px] text-slate-500">
+                              Menampilkan {categoryItems.length} dari {item.count} transaksi terbaru yang dimuat.
+                            </p>
+                          )}
+                        </>
+                      )}
+
+                      {onSelectCategory && (
+                        <div className="pt-1 flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => onSelectCategory(item.category)}
+                            className={`px-3 py-1.5 min-h-[36px] text-xs font-semibold rounded-lg transition-colors ${
+                              isSelected
+                                ? 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-50'
+                                : 'bg-[#1E3A8A] text-white hover:bg-blue-900'
+                            }`}
+                          >
+                            {isSelected
+                              ? 'Tampilkan Semua Kategori'
+                              : 'Saring Ringkasan'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -495,7 +638,7 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
               Ringkasan per Hari ({dailySummary.length})
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Tanggal terbaru di paling atas · ketuk baris hari untuk melihat rincian transaksi
+              Tanggal terbaru di paling atas · ketuk baris tanggal untuk rincian transaksi
             </p>
           </div>
 
@@ -507,8 +650,8 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
         </div>
 
         {dailySummary.length === 0 ? (
-          <div className="py-8 text-center text-sm text-slate-500">
-            Belum ada data bertanggal pada filter ini.
+          <div className="py-10 text-center text-sm text-slate-500">
+            Belum ada catatan transaksi bertanggal pada filter ini.
           </div>
         ) : (
           <>
@@ -627,13 +770,13 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                     </button>
 
                     {isExpanded && (
-                      <div className="mt-2 ml-2 sm:ml-6 pl-3 border-l border-slate-200 divide-y divide-slate-100">
+                      <div className="mt-2 ml-1 sm:ml-6 pl-3 border-l border-slate-200 divide-y divide-slate-100">
                         {day.items.map((item) => {
                           const isExp = item.type === 'pengeluaran';
                           return (
                             <div
-                              key={item.id}
-                              className="py-2 flex items-center justify-between gap-3 text-xs"
+                              key={item.clientKey || item.id}
+                              className="py-2 flex items-center justify-between gap-2 text-xs"
                             >
                               <div className="min-w-0 flex items-center gap-2">
                                 {isExp ? (
@@ -647,15 +790,15 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                                   </span>
                                 )}
                                 <div className="min-w-0">
-                                  <div className="text-slate-900 font-medium truncate">
+                                  <div className="text-slate-800 font-medium truncate">
                                     {item.description ||
                                       (isExp ? item.category : 'Pemasukan')}
                                   </div>
-                                  {isExp && item.category && (
-                                    <div className="text-[11px] text-slate-500 truncate">
-                                      {item.category}
-                                    </div>
-                                  )}
+                                  <div className="text-[11px] text-slate-500">
+                                    {isExp && item.category
+                                      ? item.category
+                                      : 'Pemasukan'}
+                                  </div>
                                 </div>
                               </div>
                               <span

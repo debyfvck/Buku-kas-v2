@@ -26,6 +26,7 @@ import {
   notifySessionExpired,
 } from './authSession';
 import { isLegacyAppsScriptError, postToAppsScript } from './appsScriptClient';
+import { getLastUsedAiApi } from './aiParser';
 import { mergeCategoryIconsFromServer } from '../components/CategoryIcon';
 
 export {
@@ -277,6 +278,7 @@ export async function writeViaAppsScript(
         action: 'append';
         sheetTitle: string;
         drafts: DraftTransaction[];
+        sourceApi?: string;
       }
     | {
         action: 'update';
@@ -307,10 +309,13 @@ export async function writeViaAppsScript(
         amount: Number(d.amount) || 0,
       }),
     );
+    const resolvedSourceApi =
+      payload.sourceApi !== undefined ? payload.sourceApi : getLastUsedAiApi();
     body = {
       action: 'append',
       sheetTitle: payload.sheetTitle,
       rows,
+      sourceApi: resolvedSourceApi || '',
       token,
     };
   } else if (payload.action === 'update') {

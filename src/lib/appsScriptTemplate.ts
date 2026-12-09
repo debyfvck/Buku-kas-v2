@@ -38,10 +38,23 @@ function normalizeSessionMinutes(raw) {
   return rounded;
 }
 
+var _reqPropsCache = null;
+
+function getScriptPropsMap() {
+  if (!_reqPropsCache) {
+    _reqPropsCache = PropertiesService.getScriptProperties().getProperties() || {};
+  }
+  return _reqPropsCache;
+}
+
+function invalidateScriptPropsCache() {
+  _reqPropsCache = null;
+}
+
 function getConfiguredSessionMinutes(overrideRaw) {
   var fromReq = normalizeSessionMinutes(overrideRaw);
   if (fromReq !== null) return fromReq;
-  var propMin = PropertiesService.getScriptProperties().getProperty('SESSION_TTL_MINUTES');
+  var propMin = getScriptPropsMap()['SESSION_TTL_MINUTES'];
   var fromProp = normalizeSessionMinutes(propMin);
   if (fromProp !== null) return fromProp;
   return DEFAULT_SESSION_MINUTES;
@@ -53,7 +66,7 @@ function jsonOutput(obj) {
 }
 
 function getConfiguredPassword() {
-  var propPass = PropertiesService.getScriptProperties().getProperty('ACCESS_PASSWORD');
+  var propPass = getScriptPropsMap()['ACCESS_PASSWORD'];
   if (propPass && String(propPass).trim() !== '') {
     return String(propPass).trim();
   }
@@ -61,16 +74,16 @@ function getConfiguredPassword() {
 }
 
 function getGeminiApiKey() {
-  var key = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  var key = getScriptPropsMap()['GEMINI_API_KEY'];
   return key ? String(key).trim() : '';
 }
 
 function getSessionSecret() {
-  var props = PropertiesService.getScriptProperties();
-  var secret = props.getProperty('SESSION_SECRET');
+  var secret = getScriptPropsMap()['SESSION_SECRET'];
   if (!secret || String(secret).length < 16) {
     secret = Utilities.getUuid() + '-' + Utilities.getUuid();
-    props.setProperty('SESSION_SECRET', secret);
+    PropertiesService.getScriptProperties().setProperty('SESSION_SECRET', secret);
+    if (_reqPropsCache) _reqPropsCache['SESSION_SECRET'] = secret;
   }
   return secret;
 }
@@ -414,6 +427,417 @@ function normalizeParsedItem(raw, categoryNames, fallbackDate) {
   return result;
 }
 
+function getDynamicParseConfig(text) {
+  var len = String(text || '').length;
+  if (len <= 180) {
+    return {
+      maxTokens: 1024,
+      preferBudgetZero: true
+    };
+  }
+  if (len <= 800) {
+    return {
+      maxTokens: 3072,
+      preferBudgetZero: false
+    };
+  }
+  return {
+    maxTokens: 8192,
+    preferBudgetZero: false
+  };
+}
+
+function buildGeminiFetchReq(target, apiKey, systemInstruction, contents, responseSchema, maxTokens) {
+  var genCfg = {
+    maxOutputTokens: maxTokens || 2048,
+    responseMimeType: 'application/json',
+    responseSchema: responseSchema
+  };
+  if (target.thinkingMode === 'minimal') {
+    genCfg.thinkingConfig = { thinkingLevel: 'MINIMAL' };
+  } else if (target.thinkingMode === 'budget0') {
+    genCfg.thinkingConfig = { thinkingBudget: 0 };
+  } else if (target.thinkingMode === 'low') {
+    genCfg.thinkingConfig = { thinkingLevel: 'LOW' };
+  }
+  return {
+    url: target.url,
+    method: 'post',
+    contentType: 'application/json',
+    headers: {
+      'x-goog-api-key': apiKey
+    },
+    payload: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents: contents,
+      generationConfig: genCfg
+    }),
+    muteHttpExceptions: true
+  };
+}
+
+function parseAiJsonText(rawText) {
+  var cleaned = String(rawText || '').trim();
+  cleaned = cleaned
+    .replace(new RegExp('^\\\\x60{3}(?:json)?\\\\s*', 'i'), '')
+    .replace(new RegExp('\\\\s*\\\\x60{3}$', 'i'), '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch (e1) {}
+  var firstBrace = cleaned.indexOf('{');
+  var lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    var slice = cleaned.slice(firstBrace, lastBrace + 1);
+    try {
+      return JSON.parse(slice);
+    } catch (e2) {}
+  }
+  return null;
+}
+
+function parseGeminiHttpResponse(res) {
+  var code = res.getResponseCode();
+  var rawBody = res.getContentText();
+  if (code >= 200 && code < 300) {
+    try {
+      var data = JSON.parse(rawBody);
+      var candidate = data.candidates && data.candidates[0];
+      var finishReason = candidate && candidate.finishReason;
+      var parts = (candidate && candidate.content && candidate.content.parts) || [];
+      var textChunks = [];
+      for (var pIdx = 0; pIdx < parts.length; pIdx++) {
+        if (parts[pIdx] && !parts[pIdx].thought && parts[pIdx].text) {
+          textChunks.push(String(parts[pIdx].text));
+        }
+      }
+      var responseText = textChunks.join('');
+      if (responseText) {
+        var parsedObj = parseAiJsonText(responseText);
+        if (parsedObj) {
+          return { ok: true, code: code, parsed: parsedObj };
+        }
+        if (finishReason === 'MAX_TOKENS') {
+          return {
+            ok: false,
+            code: code,
+            error: 'Teks terlalu panjang sehingga hasil AI terpotong. Coba pecah teks menjadi beberapa bagian yang lebih pendek.'
+          };
+        }
+        return { ok: false, code: code, error: 'Respons AI tidak dalam format JSON yang valid. Silakan coba lagi.' };
+      }
+    } catch (jsonErr) {
+      return { ok: false, code: code, error: 'Respons AI tidak dalam format JSON yang valid. Silakan coba lagi.' };
+    }
+  }
+  var errMsg = 'Gemini API error (' + code + ')';
+  try {
+    var errObj = JSON.parse(rawBody);
+    if (errObj && errObj.error && errObj.error.message) {
+      errMsg = errObj.error.message;
+    }
+  } catch (ignore) {}
+  return { ok: false, code: code, error: errMsg };
+}
+
+function saveFastestGeminiTarget(scriptCache, scriptProps, keyTag, targetId, prevId, prevTag) {
+  scriptCache.put('FAST_GEMINI_V6_' + keyTag, targetId, 21600);
+  if (prevId !== targetId || prevTag !== keyTag) {
+    scriptProps.setProperty('FASTEST_GEMINI_V6_ID', targetId);
+    scriptProps.setProperty('FASTEST_GEMINI_V6_TAG', keyTag);
+    if (_reqPropsCache) {
+      _reqPropsCache['FASTEST_GEMINI_V6_ID'] = targetId;
+      _reqPropsCache['FASTEST_GEMINI_V6_TAG'] = keyTag;
+    }
+  }
+}
+
+function clearFastestGeminiTarget(scriptCache, scriptProps, keyTag) {
+  scriptCache.remove('FAST_GEMINI_V6_' + keyTag);
+  scriptProps.deleteProperty('FASTEST_GEMINI_V6_ID');
+  scriptProps.deleteProperty('FASTEST_GEMINI_V6_TAG');
+  if (_reqPropsCache) {
+    delete _reqPropsCache['FASTEST_GEMINI_V6_ID'];
+    delete _reqPropsCache['FASTEST_GEMINI_V6_TAG'];
+  }
+}
+
+function callFastGeminiJson(apiKey, systemInstruction, contents, responseSchema, maxTokens, preferBudgetZero) {
+  var isVertexExpressKey = apiKey.indexOf('AQ.') === 0;
+  var fastBatch = isVertexExpressKey
+    ? (preferBudgetZero
+        ? [
+            {
+              id: 'v1-35lite-b0',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (Vertex)',
+              url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'budget0'
+            },
+            {
+              id: 'v1-31lite-min',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.1 Flash-Lite (Vertex)',
+              url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            },
+            {
+              id: 'v1-35lite-min',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (Vertex)',
+              url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            }
+          ]
+        : [
+            {
+              id: 'v1-31lite-min',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.1 Flash-Lite (Vertex)',
+              url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            },
+            {
+              id: 'v1-35lite-min',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (Vertex)',
+              url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            },
+            {
+              id: 'v1-35lite-b0',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (Vertex)',
+              url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'budget0'
+            },
+            {
+              id: 'v1b1-35lite-min',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (Vertex Beta)',
+              url: 'https://aiplatform.googleapis.com/v1beta1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            }
+          ])
+    : (preferBudgetZero
+        ? [
+            {
+              id: 'as-35lite-b0',
+              host: 'generativelanguage.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (AI Studio)',
+              url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'budget0'
+            },
+            {
+              id: 'as-35lite-min',
+              host: 'generativelanguage.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (AI Studio)',
+              url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            },
+            {
+              id: 'as-31lite-min',
+              host: 'generativelanguage.googleapis.com',
+              label: 'Gemini 3.1 Flash-Lite (AI Studio)',
+              url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            }
+          ]
+        : [
+            {
+              id: 'as-35lite-min',
+              host: 'generativelanguage.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (AI Studio)',
+              url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            },
+            {
+              id: 'as-35lite-b0',
+              host: 'generativelanguage.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (AI Studio)',
+              url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'budget0'
+            },
+            {
+              id: 'as-31lite-min',
+              host: 'generativelanguage.googleapis.com',
+              label: 'Gemini 3.1 Flash-Lite (AI Studio)',
+              url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            }
+          ]);
+
+  var fallbackBatch = isVertexExpressKey
+    ? [
+        {
+          id: 'v1-35lite-none',
+          host: 'aiplatform.googleapis.com',
+          label: 'Gemini 3.5 Flash-Lite (Vertex)',
+          url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
+          thinkingMode: 'none'
+        },
+        {
+          id: 'v1-4hyd-low',
+          host: 'aiplatform.googleapis.com',
+          label: 'Gemini 4 Hydrogen (Vertex)',
+          url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-hydrogen:generateContent',
+          thinkingMode: 'low'
+        },
+        {
+          id: 'as-35lite-min',
+          host: 'generativelanguage.googleapis.com',
+          label: 'Gemini 3.5 Flash-Lite (AI Studio)',
+          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+          thinkingMode: 'minimal'
+        },
+        {
+          id: 'as-31lite-min',
+          host: 'generativelanguage.googleapis.com',
+          label: 'Gemini 3.1 Flash-Lite (AI Studio)',
+          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+          thinkingMode: 'minimal'
+        }
+      ]
+    : [
+        {
+          id: 'as-35lite-none',
+          host: 'generativelanguage.googleapis.com',
+          label: 'Gemini 3.5 Flash-Lite (AI Studio)',
+          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+          thinkingMode: 'none'
+        },
+        {
+          id: 'as-4hyd-low',
+          host: 'generativelanguage.googleapis.com',
+          label: 'Gemini 4 Hydrogen (AI Studio)',
+          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent',
+          thinkingMode: 'low'
+        }
+      ];
+
+  var allTargets = fastBatch.concat(fallbackBatch);
+  var targetById = {};
+  for (var idx = 0; idx < allTargets.length; idx++) {
+    if (!targetById[allTargets[idx].id]) {
+      targetById[allTargets[idx].id] = allTargets[idx];
+    }
+  }
+
+  var scriptCache = CacheService.getScriptCache();
+  var scriptProps = PropertiesService.getScriptProperties();
+  var reqProps = getScriptPropsMap();
+  var keyTag = apiKey.slice(0, 10);
+  var cachedId = scriptCache.get('FAST_GEMINI_V6_' + keyTag) || '';
+  var cachedTag = cachedId ? keyTag : '';
+  if (!cachedId) {
+    cachedId = reqProps['FASTEST_GEMINI_V6_ID'] || '';
+    cachedTag = reqProps['FASTEST_GEMINI_V6_TAG'] || '';
+  }
+
+  var lastError = 'Gagal menghubungi Gemini AI.';
+  var lastStatusCode = 0;
+
+  if (cachedId && cachedTag === keyTag && targetById[cachedId]) {
+    var cachedTarget = targetById[cachedId];
+    var singleStart = Date.now();
+    try {
+      var singleRes = UrlFetchApp.fetch(
+        cachedTarget.url,
+        buildGeminiFetchReq(cachedTarget, apiKey, systemInstruction, contents, responseSchema, maxTokens)
+      );
+      var singleParsed = parseGeminiHttpResponse(singleRes);
+      if (singleParsed.ok) {
+        if (Date.now() - singleStart > 4500) {
+          clearFastestGeminiTarget(scriptCache, scriptProps, keyTag);
+        } else {
+          scriptCache.put('FAST_GEMINI_V6_' + keyTag, cachedId, 21600);
+        }
+        return {
+          ok: true,
+          parsed: singleParsed.parsed,
+          usedApi: cachedTarget.label
+        };
+      }
+      lastStatusCode = singleParsed.code;
+      lastError = singleParsed.error || lastError;
+      clearFastestGeminiTarget(scriptCache, scriptProps, keyTag);
+    } catch (singleErr) {
+      var singleErrMsg = String((singleErr && singleErr.message) || singleErr || '');
+      if (/permission|urlfetchapp|auth/i.test(singleErrMsg)) {
+        return {
+          ok: false,
+          error: 'Izin UrlFetchApp di Apps Script belum diaktifkan. Buka editor Apps Script, pilih fungsi "izinkanAksesAI", klik Run dan izinkan akses, lalu Deploy New Version.'
+        };
+      }
+      lastError = 'Gagal memanggil Gemini API: ' + singleErrMsg;
+      clearFastestGeminiTarget(scriptCache, scriptProps, keyTag);
+    }
+  }
+
+  var batches = [fastBatch, fallbackBatch];
+  for (var b = 0; b < batches.length; b++) {
+    var batch = batches[b];
+    var reqs = [];
+    for (var r = 0; r < batch.length; r++) {
+      if (batch[r].id === cachedId) continue;
+      reqs.push({
+        target: batch[r],
+        req: buildGeminiFetchReq(batch[r], apiKey, systemInstruction, contents, responseSchema, maxTokens)
+      });
+    }
+    if (reqs.length === 0) continue;
+
+    var fetchPayloads = [];
+    for (var fp = 0; fp < reqs.length; fp++) {
+      fetchPayloads.push(reqs[fp].req);
+    }
+
+    var responses;
+    try {
+      responses = UrlFetchApp.fetchAll(fetchPayloads);
+    } catch (batchErr) {
+      var batchErrMsg = String((batchErr && batchErr.message) || batchErr || '');
+      if (/permission|urlfetchapp|auth/i.test(batchErrMsg)) {
+        return {
+          ok: false,
+          error: 'Izin UrlFetchApp di Apps Script belum diaktifkan. Buka editor Apps Script, pilih fungsi "izinkanAksesAI", klik Run dan izinkan akses, lalu Deploy New Version.'
+        };
+      }
+      lastError = 'Gagal memanggil Gemini API: ' + batchErrMsg;
+      continue;
+    }
+
+    for (var k = 0; k < responses.length; k++) {
+      var candTarget = reqs[k].target;
+      var candParsed = parseGeminiHttpResponse(responses[k]);
+      if (candParsed.ok) {
+        saveFastestGeminiTarget(scriptCache, scriptProps, keyTag, candTarget.id, cachedId, cachedTag);
+        return {
+          ok: true,
+          parsed: candParsed.parsed,
+          usedApi: candTarget.label
+        };
+      }
+      lastStatusCode = candParsed.code;
+      lastError = candParsed.error || lastError;
+    }
+  }
+
+  if (lastStatusCode === 503 || /high demand/i.test(lastError)) {
+    return {
+      ok: false,
+      error: 'Server Gemini AI sedang mengalami lonjakan trafik sementara (503). Tunggu beberapa detik lalu coba proses lagi.'
+    };
+  }
+  if (/has not been used in project|is disabled|SERVICE_DISABLED/i.test(lastError)) {
+    return {
+      ok: false,
+      error: 'API Gemini pada project Google Cloud Anda belum diaktifkan, atau GEMINI_API_KEY berasal dari project yang API-nya nonaktif. Solusi termudah: buat API key gratis baru di https://aistudio.google.com/apikey lalu tempel ke Script Properties (GEMINI_API_KEY). Detail: ' + lastError
+    };
+  }
+  return { ok: false, error: lastError };
+}
+
 function handleParseTransactions(body) {
   var apiKey = getGeminiApiKey();
   if (!apiKey) {
@@ -448,243 +872,64 @@ function handleParseTransactions(body) {
   var rulesLines = [];
   if (categoryRules.length > 0) {
     for (var k = 0; k < categoryRules.length; k++) {
-      rulesLines.push((k + 1) + '. "' + categoryRules[k].name + '" — Acuan Kolom B: ' + (categoryRules[k].guide || '(gunakan makna nama kategori)'));
+      rulesLines.push((k + 1) + '. "' + categoryRules[k].name + '" — ' + (categoryRules[k].guide || '(umum)'));
     }
   } else {
-    rulesLines.push('1. "Lainnya" — Acuan Kolom B: pengeluaran umum');
+    rulesLines.push('1. "Lainnya" — pengeluaran umum');
   }
 
   var systemInstruction = [
-    'Kamu adalah asisten pencatat keuangan pribadi berbahasa Indonesia yang sangat teliti.',
-    'Tugasmu mengekstrak catatan transaksi bebas pengguna menjadi daftar transaksi JSON yang siap disimpan ke Google Sheets.',
-    '',
-    'Aturan wajib:',
-    '1. Jenis transaksi (type): pilih "pengeluaran" atau "pemasukan". Jika tidak disebut jelas, anggap "pengeluaran".',
-    '2. Kategori (category) — BACA KONTEKS PENERIMA & TUJUAN DENGAN TELITI:',
-    '   - Evaluasi SETIAP transaksi secara terpisah; jangan menyamakan kategori transaksi kedua dengan transaksi pertama.',
-    '   - Untuk "pengeluaran": WAJIB pilih PERSIS salah satu nama kategori dari KOLOM A sheet "KATEGORI" berdasarkan kecocokan paling spesifik dengan Kolom A dan Acuan Kolom B.',
-    '   - ATURAN PRIORITAS PENERIMA/TUJUAN: Jika catatan menyebut penerima atau peruntukan khusus (contoh: "untuk bapak", "buat ibu", "untuk orang tua", "untuk keluarga", "buat anak/adik/kakak/istri/suami", "untuk teman", "kado", "sedekah/donasi"), PRIORITASKAN kategori yang sesuai dengan penerima/tujuan tersebut (misalnya kategori Orang Tua & Keluarga) di atas jenis barangnya (meskipun barangnya makanan/minuman/belanja).',
-    '   - Contoh penting: "nasi goreng untuk bapak olean rp9.000" -> penerimanya adalah bapak, sehingga JANGAN dimasukkan ke pengeluaran/makan pribadi jika ada kategori keluarga/orang tua di Kolom A; pilih kategori keluarga/orang tua tersebut.',
-    '   - Jika tidak ada penerima/tujuan khusus, baru cocokkan berdasarkan jenis barang/aktivitas dengan Kolom B.',
-    '   - Jangan pernah membuat nama kategori baru di luar daftar Kolom A.',
-    '   - Untuk "pemasukan": isi category dengan string kosong "".',
-    '3. Nominal (amount) & Perhitungan Jumlah:',
-    '   - Tafsirkan angka dan singkatan Rupiah Indonesia secara tepat ("3rb"/"3k" -> 3000, "10.000"/"rp9.000" -> 10000/9000, "1.5jt" -> 1500000).',
-    '   - Jika beberapa item berbeda ditulis berurutan dengan SATU nominal di akhir (contoh: "Nasi pecel 3 kerupuk bawang 2 10.000"), anggap nominal terakhir tersebut sebagai HARGA TOTAL gabungan semua item itu (amount = 10000), bukan dikalikan.',
-    '   - Hanya jika jelas satu jenis barang diikuti jumlah dan harga satuan (misal "bakso 3 3rb", "es teh 2 @5k", "3 gorengan 2000an"), KALIKAN jumlah dengan harga satuan untuk mendapatkan total akhir (3 x 3000 = 9000).',
-    '   - Jika nominal sudah merupakan harga total keseluruhan (misal "bakso 3 porsi 30rb" atau "kopi 2 gelas total 25k"), gunakan total tersebut tanpa dikalikan lagi.',
-    '4. Tanggal (date): format YYYY-MM-DD dengan acuan hari ini = ' + refDate + '.',
-    '5. Keterangan (description) & Alasan (note):',
-    '   - description: tulis ringkas, natural, dan informatif (contoh: "Nasi pecel 3, kerupuk bawang 2" atau "Nasi goreng untuk bapak Olean").',
-    '   - note: jelaskan singkat 1 kalimat alasan pemilihan kategori berdasarkan penerima/tujuan dan Acuan Kolom B.'
+    'Ekstrak catatan transaksi Indonesia ke JSON array "transactions".',
+    '1. PEMISAHAN WAJIB: Jika item dipisah koma (,), titik koma (;), atau baris baru, ATAU masing-masing item punya nominal sendiri (contoh: "Bakpao 3rb, ayam goreng 5rb, pentol 6rb"), WAJIB pisahkan menjadi transaksi TERPISAH (3 objek berbeda: 3000, 5000, 6000). JANGAN PERNAH digabung jadi 1 transaksi.',
+    '2. PENGGABUNGAN HANYA JIKA: beberapa item disebut TANPA koma pemisah nominal dan hanya ada 1 nominal di akhir (contoh: "nasi pecel 3 kerupuk 2 10.000" -> 1 transaksi total 10000).',
+    '3. type: "pengeluaran"|"pemasukan" (default pengeluaran).',
+    '4. category: untuk pengeluaran pilih PERSIS 1 nama Kolom A tiap transaksi; pemasukan "". Evaluasi tiap item; jika ada penerima/tujuan (untuk bapak/ibu/orang tua/keluarga/teman/kado/donasi), prioritaskan kategori penerima.',
+    '5. amount: integer IDR ("3rb"/"3k"=3000, "10.000-an"=10000, "1.5jt"=1500000). 1 item + qty + harga satuan ("bakso 3 3rb", "kerupuk 2 @2000") = kalikan qty x harga. Jika sudah total ("bakso 3 porsi 30rb"), pakai langsung.',
+    '6. date: YYYY-MM-DD (hari ini ' + refDate + '). description: ringkas & jelas per item.'
   ].join('\\n');
 
   var userPrompt = [
-    'Tanggal acuan hari ini: ' + refDate,
-    'Daftar Kategori Resmi (Kolom A) beserta Acuan Penggunaan (Kolom B):',
+    'Tanggal: ' + refDate,
+    'Kategori:',
     rulesLines.join('\\n'),
-    '',
-    'Teks input pengguna:',
-    text
+    'Teks: ' + text
   ].join('\\n');
 
-  var baseGenerationConfig = {
-    responseMimeType: 'application/json',
-    responseSchema: {
-      type: 'OBJECT',
-      properties: {
-        transactions: {
-          type: 'ARRAY',
-          items: {
-            type: 'OBJECT',
-            properties: {
-              type: { type: 'STRING' },
-              date: { type: 'STRING' },
-              description: { type: 'STRING' },
-              note: { type: 'STRING' },
-              category: { type: 'STRING' },
-              amount: { type: 'NUMBER' }
-            },
-            required: ['type', 'date', 'description', 'note', 'category', 'amount']
-          }
+  var responseSchema = {
+    type: 'OBJECT',
+    properties: {
+      transactions: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            type: { type: 'STRING' },
+            date: { type: 'STRING' },
+            description: { type: 'STRING' },
+            category: { type: 'STRING' },
+            amount: { type: 'NUMBER' }
+          },
+          required: ['type', 'date', 'description', 'category', 'amount']
         }
-      },
-      required: ['transactions']
-    }
+      }
+    },
+    required: ['transactions']
   };
 
-  var isVertexExpressKey = apiKey.indexOf('AQ.') === 0;
-  var targets = isVertexExpressKey
-    ? [
-        {
-          url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
-          thinkingConfig: null
-        },
-        {
-          url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash:generateContent',
-          thinkingConfig: null
-        },
-        {
-          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
-          thinkingConfig: null
-        },
-        {
-          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent',
-          thinkingConfig: null
-        }
-      ]
-    : [
-        {
-          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
-          thinkingConfig: null
-        },
-        {
-          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent',
-          thinkingConfig: null
-        },
-        {
-          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
-          thinkingConfig: { thinkingLevel: 'MINIMAL' }
-        },
-        {
-          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent',
-          thinkingConfig: { thinkingLevel: 'LOW' }
-        }
-      ];
-
-  var scriptProps = PropertiesService.getScriptProperties();
-  var keyTag = apiKey.slice(0, 10);
-  var cachedEndpoint = scriptProps.getProperty('WORKING_GEMINI_ENDPOINT');
-  var cachedTag = scriptProps.getProperty('WORKING_GEMINI_KEY_TAG');
-  if (cachedEndpoint && cachedTag === keyTag) {
-    for (var tIdx = 0; tIdx < targets.length; tIdx++) {
-      if (targets[tIdx].url === cachedEndpoint && tIdx > 0) {
-        var foundTarget = targets.splice(tIdx, 1)[0];
-        targets.unshift(foundTarget);
-        break;
-      }
-    }
+  var parseCfg = getDynamicParseConfig(text);
+  var geminiRes = callFastGeminiJson(
+    apiKey,
+    systemInstruction,
+    [{ role: 'user', parts: [{ text: userPrompt }] }],
+    responseSchema,
+    parseCfg.maxTokens,
+    parseCfg.preferBudgetZero
+  );
+  if (!geminiRes.ok) {
+    return jsonOutput({ ok: false, error: geminiRes.error });
   }
 
-  var responseText = '';
-  var lastError = 'Gagal menghubungi Gemini AI.';
-  var lastStatusCode = 0;
-  var retryableTargets = [];
-
-  for (var pass = 0; pass < 2 && !responseText; pass++) {
-    var activeTargets = pass === 0 ? targets : retryableTargets.slice(0, 1);
-    if (activeTargets.length === 0) break;
-    if (pass === 1) {
-      Utilities.sleep(600);
-    }
-    var nextRetryTargets = [];
-
-    for (var m = 0; m < activeTargets.length; m++) {
-      var target = activeTargets[m];
-      var genCfg = {
-        responseMimeType: baseGenerationConfig.responseMimeType,
-        responseSchema: baseGenerationConfig.responseSchema
-      };
-      if (target.thinkingConfig) {
-        genCfg.thinkingConfig = target.thinkingConfig;
-      }
-      var requestPayload = {
-        systemInstruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-        generationConfig: genCfg
-      };
-
-      var res;
-      try {
-        res = UrlFetchApp.fetch(target.url, {
-          method: 'post',
-          contentType: 'application/json',
-          headers: {
-            'x-goog-api-key': apiKey
-          },
-          payload: JSON.stringify(requestPayload),
-          muteHttpExceptions: true
-        });
-      } catch (fetchErr) {
-        var fetchMsg = String((fetchErr && fetchErr.message) || fetchErr || '');
-        if (/permission|urlfetchapp|auth/i.test(fetchMsg)) {
-          return jsonOutput({
-            ok: false,
-            error: 'Izin UrlFetchApp di Apps Script belum diaktifkan. Buka editor Apps Script, pilih fungsi "izinkanAksesAI", klik Run dan izinkan akses, lalu Deploy New Version.'
-          });
-        }
-        lastError = 'Gagal memanggil Gemini API: ' + fetchMsg;
-        continue;
-      }
-      var code = res.getResponseCode();
-      var rawBody = res.getContentText();
-      lastStatusCode = code;
-
-      if (code >= 200 && code < 300) {
-        var data = JSON.parse(rawBody);
-        var candidate = data.candidates && data.candidates[0];
-        var parts = (candidate && candidate.content && candidate.content.parts) || [];
-        responseText = '';
-        for (var pIdx = 0; pIdx < parts.length; pIdx++) {
-          if (parts[pIdx] && !parts[pIdx].thought && parts[pIdx].text) {
-            responseText = String(parts[pIdx].text);
-            break;
-          }
-        }
-        if (responseText) {
-          if (cachedEndpoint !== target.url || cachedTag !== keyTag) {
-            scriptProps.setProperty('WORKING_GEMINI_ENDPOINT', target.url);
-            scriptProps.setProperty('WORKING_GEMINI_KEY_TAG', keyTag);
-          }
-          break;
-        }
-      }
-
-      if ((code === 400 || code === 404 || code === 410) && cachedEndpoint === target.url) {
-        scriptProps.deleteProperty('WORKING_GEMINI_ENDPOINT');
-        scriptProps.deleteProperty('WORKING_GEMINI_KEY_TAG');
-        cachedEndpoint = '';
-      }
-
-      lastError = 'Gemini API error (' + code + ')';
-      try {
-        var errObj = JSON.parse(rawBody);
-        if (errObj && errObj.error && errObj.error.message) {
-          lastError = errObj.error.message;
-        }
-      } catch (ignore) {}
-
-      if (code === 429 || code === 502 || code === 503 || code === 504) {
-        nextRetryTargets.push(target);
-        continue;
-      }
-      if (code >= 400 && code < 600) {
-        continue;
-      }
-      break;
-    }
-
-    retryableTargets = nextRetryTargets;
-  }
-
-  if (!responseText) {
-    if (lastStatusCode === 503 || /high demand/i.test(lastError)) {
-      return jsonOutput({
-        ok: false,
-        error: 'Server Gemini AI sedang mengalami lonjakan trafik sementara (503). Tunggu beberapa detik lalu coba proses lagi.'
-      });
-    }
-    return jsonOutput({ ok: false, error: lastError });
-  }
-
-  var parsedJson;
-  try {
-    parsedJson = JSON.parse(responseText);
-  } catch (err) {
-    return jsonOutput({ ok: false, error: 'Respons AI tidak dalam format JSON yang valid.' });
-  }
-
-  var rawItems = Array.isArray(parsedJson.transactions) ? parsedJson.transactions : [];
+  var rawItems = Array.isArray(geminiRes.parsed && geminiRes.parsed.transactions) ? geminiRes.parsed.transactions : [];
   var normalized = [];
   for (var x = 0; x < rawItems.length; x++) {
     var item = normalizeParsedItem(rawItems[x], categoryNames, refDate);
@@ -698,10 +943,11 @@ function handleParseTransactions(body) {
     });
   }
 
-  return jsonOutput({ ok: true, transactions: normalized });
+  return jsonOutput({ ok: true, transactions: normalized, usedApi: geminiRes.usedApi });
 }
 
 function doPost(e) {
+  invalidateScriptPropsCache();
   try {
     var body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
 
@@ -737,6 +983,10 @@ function doPost(e) {
       });
     }
 
+    if (body.action === 'ping') {
+      return jsonOutput({ ok: true });
+    }
+
     if (body.action === 'changePassword') {
       var currentPass = String(body.currentPassword || '');
       var expectedPass = getConfiguredPassword();
@@ -756,6 +1006,7 @@ function doPost(e) {
       var props = PropertiesService.getScriptProperties();
       props.setProperty('ACCESS_PASSWORD', newPass);
       props.setProperty('SESSION_SECRET', Utilities.getUuid() + '-' + Utilities.getUuid());
+      invalidateScriptPropsCache();
       var chMinutes = getConfiguredSessionMinutes(body.sessionDurationMinutes);
       var nextExpiresAt = Date.now() + chMinutes * 60 * 1000;
       var nextToken = signSessionToken(nextExpiresAt);
@@ -785,6 +1036,7 @@ function doPost(e) {
       }
       var prevMinutes = getConfiguredSessionMinutes(null);
       PropertiesService.getScriptProperties().setProperty('SESSION_TTL_MINUTES', String(nextMinutes));
+      invalidateScriptPropsCache();
       var refreshedExpiresAt = Date.now() + nextMinutes * 60 * 1000;
       var refreshedToken = signSessionToken(refreshedExpiresAt);
       appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{

@@ -15,6 +15,7 @@ export type PendingSyncOp =
       txType: TransactionType;
       drafts: DraftTransaction[];
       optimisticRecords: TransactionRecord[];
+      sourceApi?: string;
       status: PendingOpStatus;
       error?: string;
     }

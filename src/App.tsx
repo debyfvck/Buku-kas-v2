@@ -50,6 +50,7 @@ import {
   DEFAULT_APPS_SCRIPT_URL,
   isValidAppsScriptUrl,
 } from './lib/appsScriptTemplate';
+import { warmAiBackend } from './lib/aiParser';
 import {
   checkSessionStatus,
   clearInMemorySessionToken,
@@ -394,6 +395,8 @@ export default function App() {
       setPendingMutation(null);
       setCategoryModal(null);
       setThemeSettingsOpen(false);
+      setActiveView('dashboard');
+      setFilters(INITIAL_FILTERS);
       setAuthNotice(notice);
     },
     [],
@@ -1519,6 +1522,8 @@ export default function App() {
 
             <button
               type="button"
+              onMouseEnter={() => warmAiBackend(appsScriptUrl)}
+              onFocus={() => warmAiBackend(appsScriptUrl)}
               onClick={() => setDrawerOpen(true)}
               disabled={!bootstrap}
               className={`hidden lg:inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold rounded-xl transition-colors disabled:opacity-50 whitespace-nowrap ${accent.primaryBtnClass}`}

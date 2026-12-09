@@ -106,7 +106,8 @@ export const WriteSetupModal: React.FC<WriteSetupModalProps> = ({
               <span className="text-xs font-semibold text-slate-800 leading-relaxed">
                 1. Spreadsheet &rarr; Ekstensi &rarr; Apps Script &rarr; jalankan
                 fungsi <code className="font-mono">izinkanAksesAI</code> (Run 1x)
-                &rarr; Deploy Web App (Anyone):
+                &rarr; Deploy Web App (Anyone; jika memperbarui kode, pilih{' '}
+                <em>Manage deployments &rarr; Edit &rarr; New version</em>):
               </span>
               <button
                 type="button"

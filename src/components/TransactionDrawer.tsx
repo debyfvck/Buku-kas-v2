@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Loader2,
+  Pencil,
   Plus,
   Send,
   Sparkles,
@@ -17,7 +18,11 @@ import {
   TransactionType,
 } from '../types/finance';
 import { formatDisplayDate, formatIDR, getTodayISO } from '../lib/formatters';
-import { parseTransactionsWithAI } from '../lib/aiParser';
+import {
+  clearLastUsedAiApi,
+  parseTransactionsWithAI,
+  warmAiBackend,
+} from '../lib/aiParser';
 import { CategoryIconBadge } from './CategoryIcon';
 
 interface TransactionDrawerProps {
@@ -49,12 +54,6 @@ function isRowEmpty(row: DraftTransaction): boolean {
   return !row.amount.trim() && !row.description.trim();
 }
 
-const EXAMPLE_PROMPTS = [
-  'nasi pecel 3 krupuk 3 rp3000',
-  'sarapan 15rb, parkir 2000, bensin 30rb',
-  'terima pembayaran freelance 1.5jt',
-];
-
 export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
   isOpen,
   defaultType,
@@ -66,6 +65,7 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
 }) => {
   const [drafts, setDrafts] = useState<DraftTransaction[]>([]);
   const [aiInput, setAiInput] = useState('');
+  const [lastSentAiText, setLastSentAiText] = useState('');
   const [isParsingAI, setIsParsingAI] = useState(false);
   const [aiElapsedSec, setAiElapsedSec] = useState(0);
   const [aiNotice, setAiNotice] = useState<string | null>(null);
@@ -75,23 +75,29 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
     null,
   );
   const abortControllerRef = useRef<AbortController | null>(null);
+  const aiTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setDrafts([createDraftRow(defaultType, categories)]);
       setAiInput('');
+      setLastSentAiText('');
       setAiNotice(null);
       setAiError(null);
       setFormError(null);
       setConfirmAction(null);
+      clearLastUsedAiApi();
+      warmAiBackend(appsScriptUrl);
     } else {
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
       setIsParsingAI(false);
       setAiElapsedSec(0);
+      setLastSentAiText('');
+      clearLastUsedAiApi();
       setConfirmAction(null);
     }
-  }, [isOpen, defaultType, categories]);
+  }, [isOpen, defaultType, categories, appsScriptUrl]);
 
   useEffect(() => {
     return () => {
@@ -111,6 +117,13 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
     }, 1000);
     return () => window.clearInterval(intervalId);
   }, [isParsingAI]);
+
+  useEffect(() => {
+    const el = aiTextareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+  }, [aiInput, isOpen]);
 
   const batchSummary = useMemo(() => {
     let expenseCount = 0;
@@ -200,14 +213,77 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
     }
     setIsParsingAI(false);
     setAiError(null);
-    setAiNotice('Analisis dihentikan. Anda dapat mengubah teks atau klik Proses Teks AI lagi.');
+    setAiNotice('Analisis dihentikan. Ketuk Edit teks terakhir untuk memperbaiki atau kirim ulang.');
+  };
+
+  const handleEditLastSentText = () => {
+    if (!lastSentAiText) return;
+    setAiInput(lastSentAiText);
+    setAiError(null);
+    setAiNotice(null);
+    window.requestAnimationFrame(() => {
+      const el = aiTextareaRef.current;
+      if (el) {
+        el.focus();
+        const len = lastSentAiText.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+  };
+
+  const validateAndOpenSaveConfirm = (): string | null => {
+    setFormError(null);
+
+    for (let i = 0; i < drafts.length; i++) {
+      const row = drafts[i];
+      const rowNum = i + 1;
+
+      if (!row.date) {
+        const msg = `Baris #${rowNum}: Tanggal wajib diisi.`;
+        setFormError(msg);
+        return msg;
+      }
+      if (row.type === 'pengeluaran' && !row.category.trim()) {
+        const msg = `Baris #${rowNum}: Kategori wajib dipilih.`;
+        setFormError(msg);
+        return msg;
+      }
+      const num = Number(row.amount);
+      if (!Number.isFinite(num) || num <= 0) {
+        const msg = `Baris #${rowNum}: Nominal harus berupa angka lebih dari 0.`;
+        setFormError(msg);
+        return msg;
+      }
+    }
+
+    setConfirmAction('save');
+    return null;
   };
 
   const handleParseWithAI = async () => {
-    if (isParsingAI) return;
+    if (isParsingAI || isSaving) return;
     const trimmed = aiInput.trim();
     if (!trimmed) {
-      setAiError('Ketik catatan transaksi terlebih dahulu sebelum diproses.');
+      setAiError('Ketik catatan transaksi terlebih dahulu sebelum dikirim.');
+      return;
+    }
+
+    const commandNormalized = trimmed.replace(/[.!?\s]+$/g, '').toLowerCase();
+    if (commandNormalized === 'simpan' || commandNormalized === 'simpan data') {
+      setAiInput('');
+      setAiNotice(null);
+      setAiError(null);
+      const validationMsg = validateAndOpenSaveConfirm();
+      if (validationMsg) {
+        setAiError(validationMsg);
+      }
+      return;
+    }
+    if (commandNormalized === 'batal' || commandNormalized === 'batalkan') {
+      setAiInput('');
+      setAiNotice(null);
+      setAiError(null);
+      handleRequestCancelConfirm();
       return;
     }
 
@@ -215,6 +291,8 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    setLastSentAiText(trimmed);
+    setAiInput('');
     setIsParsingAI(true);
     setAiNotice(null);
     setAiError(null);
@@ -249,7 +327,6 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
         const hasOnlyEmptyStarter = prev.length === 1 && isRowEmpty(prev[0]);
         return hasOnlyEmptyStarter ? newDrafts : [...prev, ...newDrafts];
       });
-      setAiInput('');
     } catch (err: unknown) {
       if (
         controller.signal.aborted ||
@@ -277,30 +354,7 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
 
   const handleRequestSaveConfirm = (e: React.FormEvent) => {
     e.preventDefault();
-    setFormError(null);
-
-    for (let i = 0; i < drafts.length; i++) {
-      const row = drafts[i];
-      const rowNum = i + 1;
-
-      if (!row.date) {
-        setFormError(`Baris #${rowNum}: Tanggal wajib diisi.`);
-        return;
-      }
-      if (row.type === 'pengeluaran' && !row.category.trim()) {
-        setFormError(`Baris #${rowNum}: Kategori wajib dipilih.`);
-        return;
-      }
-      const num = Number(row.amount);
-      if (!Number.isFinite(num) || num <= 0) {
-        setFormError(
-          `Baris #${rowNum}: Nominal harus berupa angka lebih dari 0.`,
-        );
-        return;
-      }
-    }
-
-    setConfirmAction('save');
+    validateAndOpenSaveConfirm();
   };
 
   const handleConfirmSave = async () => {
@@ -333,391 +387,364 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
       aria-modal="true"
       aria-labelledby="drawer-title"
     >
-      <div className="bg-white w-full sm:max-w-2xl h-[92dvh] sm:h-full rounded-t-3xl sm:rounded-none flex flex-col border-t sm:border-t-0 sm:border-l border-slate-200 shadow-2xl overflow-hidden">
+      <form
+        onSubmit={handleRequestSaveConfirm}
+        className="bg-white w-full sm:max-w-2xl h-[92dvh] sm:h-full rounded-t-3xl sm:rounded-none flex flex-col border-t sm:border-t-0 sm:border-l border-slate-200 shadow-2xl overflow-hidden"
+      >
         {/* Mobile Drag Handle */}
         <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto mt-2.5 mb-0.5 sm:hidden shrink-0" />
 
-        {/* Header */}
-        <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
-          <div className="min-w-0">
-            <h2
-              id="drawer-title"
-              className="text-base sm:text-lg font-semibold text-slate-900"
-            >
-              Catat Transaksi Baru
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Input teks Gemini AI atau tambah banyak baris manual (+)
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={handleRequestCancelConfirm}
-            disabled={isSaving}
-            aria-label="Tutup panel input"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-xl hover:bg-slate-100 transition-colors shrink-0"
+        {/* Sticky Top Header */}
+        <div className="px-4 sm:px-6 py-3 sm:py-4 border-b border-slate-200 bg-white shrink-0">
+          <h2
+            id="drawer-title"
+            className="text-base sm:text-lg font-semibold text-slate-900 truncate"
           >
-            <X className="w-5 h-5" />
-          </button>
+            Catat Transaksi Baru
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums truncate">
+            {batchSummary.expenseCount} Keluar · {batchSummary.incomeCount}{' '}
+            Masuk ·{' '}
+            {formatIDR(batchSummary.expenseTotal + batchSummary.incomeTotal)}
+          </p>
         </div>
 
-        {/* Body */}
-        <form
-          onSubmit={handleRequestSaveConfirm}
-          className="flex-1 flex flex-col min-h-0"
-        >
-          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 sm:py-5 space-y-5">
-            {/* Gemini AI Text Input Panel */}
-            <section className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                <div className="flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-[#1E3A8A] shrink-0" />
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Input Teks Cerdas (Gemini AI)
-                  </h3>
-                </div>
-                <span className="text-[11px] text-slate-500">
-                  Acuan Kolom A–B sheet kategori
-                </span>
-              </div>
-
-              <textarea
-                rows={2}
-                value={aiInput}
-                onChange={(e) => setAiInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleParseWithAI();
-                  }
-                }}
-                placeholder='Contoh: "nasi pecel 3 krupuk 3 rp3000"'
-                className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A8A] focus:outline-none resize-none"
-              />
-
-              <div className="space-y-2.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {EXAMPLE_PROMPTS.map((example) => (
-                    <button
-                      key={example}
-                      type="button"
-                      onClick={() => setAiInput(example)}
-                      className="text-xs text-slate-700 bg-white border border-slate-200 hover:border-slate-300 hover:bg-slate-100 rounded-lg px-2.5 py-1.5 transition-colors text-left"
-                    >
-                      {example}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void handleParseWithAI()}
-                    disabled={isParsingAI || !aiInput.trim()}
-                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] text-sm font-semibold text-white bg-[#1E3A8A] rounded-xl hover:bg-blue-900 transition-colors disabled:opacity-50"
-                  >
-                    {isParsingAI ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Sparkles className="w-4 h-4" />
-                    )}
-                    <span>
-                      {isParsingAI
-                        ? `Menganalisis Teks...${aiElapsedSec > 0 ? ` (${aiElapsedSec}d)` : ''}`
-                        : 'Proses Teks AI'}
-                    </span>
-                  </button>
-
-                  {isParsingAI && (
-                    <button
-                      type="button"
-                      onClick={handleStopAI}
-                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-sm font-semibold text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-xl transition-colors"
-                    >
-                      <Square className="w-3.5 h-3.5 fill-current" />
-                      <span>Stop</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {aiNotice && !aiError && (
-                <div
-                  role="status"
-                  className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-600"
-                >
-                  {aiNotice}
-                </div>
-              )}
-
-              {aiError && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800"
-                >
-                  {aiError}
-                </div>
-              )}
-            </section>
-
-            {/* Draft Rows Header + "+" Button */}
-            <section className="space-y-3">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Daftar Baris Siap Simpan ({drafts.length})
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    Ketuk + untuk menambah banyak baris sekaligus
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleAddRow}
-                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[44px] text-xs font-semibold text-[#1E3A8A] bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-xl transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Tambah Baris</span>
-                </button>
-              </div>
-
-              {/* Stacked Draft Cards */}
-              <div className="space-y-3">
-                {drafts.map((row, idx) => {
-                  const categoryOptions = getCategoryOptions(row.category);
-                  const isExpense = row.type === 'pengeluaran';
-                  const numericAmount = Number(row.amount);
-
-                  return (
-                    <div
-                      key={row.tempId}
-                      className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3"
-                    >
-                      <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="font-mono text-xs font-semibold text-slate-500 shrink-0">
-                            #{idx + 1}
-                          </span>
-                          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleUpdateRow(row.tempId, {
-                                  type: 'pengeluaran',
-                                })
-                              }
-                              className={`px-2.5 py-1.5 min-h-[36px] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                                isExpense
-                                  ? 'bg-white text-red-700 shadow-xs'
-                                  : 'text-slate-600'
-                              }`}
-                            >
-                              Pengeluaran
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleUpdateRow(row.tempId, {
-                                  type: 'pemasukan',
-                                })
-                              }
-                              className={`px-2.5 py-1.5 min-h-[36px] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                                !isExpense
-                                  ? 'bg-white text-emerald-700 shadow-xs'
-                                  : 'text-slate-600'
-                              }`}
-                            >
-                              Pemasukan
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => handleDuplicateRow(row)}
-                            title="Duplikat baris ini"
-                            aria-label="Duplikat baris"
-                            className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"
-                          >
-                            <Copy className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveRow(row.tempId)}
-                            title="Hapus baris ini"
-                            aria-label="Hapus baris"
-                            className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-500 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-
-                      {row.aiNote && (
-                        <div className="text-xs text-[#1E3A8A] leading-snug">
-                          AI: {row.aiNote}
-                        </div>
-                      )}
-
-                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                        <div className="sm:col-span-4">
-                          <label className="block text-xs font-medium text-slate-600 mb-1">
-                            Tanggal (Kolom A)
-                          </label>
-                          <input
-                            type="date"
-                            value={row.date}
-                            onChange={(e) =>
-                              handleUpdateRow(row.tempId, {
-                                date: e.target.value,
-                              })
-                            }
-                            required
-                            className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
-                          />
-                        </div>
-
-                        <div className="sm:col-span-4">
-                          <div className="flex items-center justify-between mb-1">
-                            <label className="block text-xs font-medium text-slate-600">
-                              Nominal ({isExpense ? 'Kolom D' : 'Kolom C'})
-                            </label>
-                            <span className="text-xs font-mono tabular-nums text-slate-500">
-                              {Number.isFinite(numericAmount) && numericAmount > 0
-                                ? formatIDR(numericAmount)
-                                : 'Rp0'}
-                            </span>
-                          </div>
-                          <input
-                            type="number"
-                            inputMode="numeric"
-                            min={1}
-                            step="any"
-                            value={row.amount}
-                            onChange={(e) =>
-                              handleUpdateRow(row.tempId, {
-                                amount: e.target.value,
-                              })
-                            }
-                            placeholder="Contoh: 15000"
-                            required
-                            className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono tabular-nums text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
-                          />
-                        </div>
-
-                        {isExpense ? (
-                          <div className="sm:col-span-4">
-                            <label className="block text-xs font-medium text-slate-600 mb-1">
-                              Kategori (Kolom A)
-                            </label>
-                            <select
-                              value={row.category}
-                              onChange={(e) =>
-                                handleUpdateRow(row.tempId, {
-                                  category: e.target.value,
-                                })
-                              }
-                              required
-                              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
-                            >
-                              {categoryOptions.map((cat) => (
-                                <option key={cat} value={cat}>
-                                  {cat}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        ) : (
-                          <div className="sm:col-span-4 flex items-end">
-                            <div className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 min-h-[44px] flex items-center text-xs text-slate-500">
-                              Pemasukan tanpa kolom kategori
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Keterangan (Kolom B)
-                        </label>
-                        <input
-                          type="text"
-                          value={row.description}
-                          onChange={(e) =>
-                            handleUpdateRow(row.tempId, {
-                              description: e.target.value,
-                            })
-                          }
-                          placeholder="Catatan singkat transaksi"
-                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
+        {/* Middle Scrollable Draft Rows */}
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 sm:py-5 space-y-4">
+          <section className="space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Daftar Baris Siap Simpan ({drafts.length})
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Ketuk + untuk menambah banyak baris sekaligus
+                </p>
               </div>
 
               <button
                 type="button"
                 onClick={handleAddRow}
-                className="w-full py-3 min-h-[44px] border border-dashed border-slate-300 rounded-2xl text-xs font-semibold text-slate-700 hover:border-[#1E3A8A] hover:text-[#1E3A8A] hover:bg-blue-50/40 transition-colors inline-flex items-center justify-center gap-1.5"
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[44px] text-xs font-semibold text-[#1E3A8A] bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-xl transition-colors whitespace-nowrap shrink-0"
               >
                 <Plus className="w-4 h-4" />
-                <span>Tambah Baris Masal (+)</span>
+                <span>Tambah Baris</span>
               </button>
-            </section>
-
-            {formError && (
-              <div
-                role="alert"
-                className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800"
-              >
-                {formError}
-              </div>
-            )}
-          </div>
-
-          {/* Sticky Footer */}
-          <div className="px-4 sm:px-6 py-3.5 sm:py-4 pb-safe bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
-            <div className="text-xs text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-              <span className="font-semibold text-slate-900">
-                {batchSummary.expenseCount} Keluar · {batchSummary.incomeCount}{' '}
-                Masuk
-              </span>
-              <span className="font-mono tabular-nums text-slate-500">
-                ({formatIDR(batchSummary.expenseTotal + batchSummary.incomeTotal)})
-              </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:flex items-center gap-2.5">
+            {/* Stacked Draft Cards */}
+            <div className="space-y-3">
+              {drafts.map((row, idx) => {
+                const categoryOptions = getCategoryOptions(row.category);
+                const isExpense = row.type === 'pengeluaran';
+                const numericAmount = Number(row.amount);
+
+                return (
+                  <div
+                    key={row.tempId}
+                    className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono text-xs font-semibold text-slate-500 shrink-0">
+                          #{idx + 1}
+                        </span>
+                        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleUpdateRow(row.tempId, {
+                                type: 'pengeluaran',
+                              })
+                            }
+                            className={`px-2.5 py-1.5 min-h-[36px] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                              isExpense
+                                ? 'bg-white text-red-700 shadow-xs'
+                                : 'text-slate-600'
+                            }`}
+                          >
+                            Pengeluaran
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleUpdateRow(row.tempId, {
+                                type: 'pemasukan',
+                              })
+                            }
+                            className={`px-2.5 py-1.5 min-h-[36px] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                              !isExpense
+                                ? 'bg-white text-emerald-700 shadow-xs'
+                                : 'text-slate-600'
+                            }`}
+                          >
+                            Pemasukan
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleDuplicateRow(row)}
+                          title="Duplikat baris ini"
+                          aria-label="Duplikat baris"
+                          className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"
+                        >
+                          <Copy className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveRow(row.tempId)}
+                          title="Hapus baris ini"
+                          aria-label="Hapus baris"
+                          className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-500 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {row.aiNote && (
+                      <div className="text-xs text-[#1E3A8A] leading-snug">
+                        AI: {row.aiNote}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                      <div className="sm:col-span-4">
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          Tanggal (Kolom A)
+                        </label>
+                        <input
+                          type="date"
+                          value={row.date}
+                          onChange={(e) =>
+                            handleUpdateRow(row.tempId, {
+                              date: e.target.value,
+                            })
+                          }
+                          required
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-4">
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-xs font-medium text-slate-600">
+                            Nominal ({isExpense ? 'Kolom D' : 'Kolom C'})
+                          </label>
+                          <span className="text-xs font-mono tabular-nums text-slate-500">
+                            {Number.isFinite(numericAmount) && numericAmount > 0
+                              ? formatIDR(numericAmount)
+                              : 'Rp0'}
+                          </span>
+                        </div>
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          step="any"
+                          value={row.amount}
+                          onChange={(e) =>
+                            handleUpdateRow(row.tempId, {
+                              amount: e.target.value,
+                            })
+                          }
+                          placeholder="Contoh: 15000"
+                          required
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono tabular-nums text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+                        />
+                      </div>
+
+                      {isExpense ? (
+                        <div className="sm:col-span-4">
+                          <label className="block text-xs font-medium text-slate-600 mb-1">
+                            Kategori (Kolom A)
+                          </label>
+                          <select
+                            value={row.category}
+                            onChange={(e) =>
+                              handleUpdateRow(row.tempId, {
+                                category: e.target.value,
+                              })
+                            }
+                            required
+                            className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+                          >
+                            {categoryOptions.map((cat) => (
+                              <option key={cat} value={cat}>
+                                {cat}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ) : (
+                        <div className="sm:col-span-4 flex items-end">
+                          <div className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 min-h-[44px] flex items-center text-xs text-slate-500">
+                            Pemasukan tanpa kolom kategori
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Keterangan (Kolom B)
+                      </label>
+                      <input
+                        type="text"
+                        value={row.description}
+                        onChange={(e) =>
+                          handleUpdateRow(row.tempId, {
+                            description: e.target.value,
+                          })
+                        }
+                        placeholder="Catatan singkat transaksi"
+                        className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleAddRow}
+              className="w-full py-3 min-h-[44px] border border-dashed border-slate-300 rounded-2xl text-xs font-semibold text-slate-700 hover:border-[#1E3A8A] hover:text-[#1E3A8A] hover:bg-blue-50/40 transition-colors inline-flex items-center justify-center gap-1.5"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Tambah Baris Masal (+)</span>
+            </button>
+          </section>
+
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800"
+            >
+              {formError}
+            </div>
+          )}
+        </div>
+
+        {/* Bottom WhatsApp-style Input Teks Cerdas (Gemini AI) */}
+        <section className="shrink-0 border-t border-slate-200 bg-slate-50 px-3 sm:px-5 pt-2.5 pb-3 sm:py-3.5 pb-safe space-y-2">
+          <div className="flex items-center justify-between gap-2 min-h-[40px]">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Sparkles className="w-3.5 h-3.5 text-[#1E3A8A] shrink-0" />
+              <h3 className="text-xs font-semibold text-slate-800 truncate">
+                Input Teks Cerdas (Gemini AI)
+              </h3>
+              {isParsingAI && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1E3A8A] shrink-0">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <span className="tabular-nums">
+                    {aiElapsedSec > 0 ? `${aiElapsedSec}d` : '...'}
+                  </span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {!isParsingAI && lastSentAiText && (
+                <button
+                  type="button"
+                  onClick={handleEditLastSentText}
+                  aria-label="Edit teks terakhir"
+                  title={`Edit teks terakhir: "${lastSentAiText}"`}
+                  className="w-10 h-10 min-h-[40px] min-w-[40px] inline-flex items-center justify-center text-[#1E3A8A] bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-xl transition-colors"
+                >
+                  <Pencil className="w-4 h-4" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleRequestCancelConfirm}
                 disabled={isSaving}
-                className="px-4 py-2.5 min-h-[44px] text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 transition-colors disabled:opacity-50"
+                aria-label="Batal"
+                title="Batal"
+                className="w-10 h-10 min-h-[40px] min-w-[40px] inline-flex items-center justify-center text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-xl transition-colors disabled:opacity-50"
               >
-                Batal
+                <X className="w-4 h-4" />
               </button>
               <button
                 type="submit"
                 disabled={isSaving || drafts.length === 0}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] text-sm font-semibold text-white bg-[#1E3A8A] rounded-xl hover:bg-blue-900 transition-colors disabled:opacity-50"
+                aria-label={`Simpan (${drafts.length})`}
+                title={`Simpan (${drafts.length})`}
+                className="w-10 h-10 min-h-[40px] min-w-[40px] inline-flex items-center justify-center text-white bg-[#1E3A8A] hover:bg-blue-900 rounded-xl transition-colors disabled:opacity-50"
               >
                 {isSaving ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
-                  <Send className="w-4 h-4" />
+                  <Check className="w-4 h-4" />
                 )}
-                <span>
-                  {isSaving ? 'Menyimpan...' : `Simpan (${drafts.length})`}
-                </span>
               </button>
             </div>
           </div>
-        </form>
-      </div>
+
+          {aiNotice && !aiError && (
+            <div
+              role="status"
+              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600"
+            >
+              {aiNotice}
+            </div>
+          )}
+
+          {aiError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800"
+            >
+              {aiError}
+            </div>
+          )}
+
+          <div className="flex items-end gap-2">
+            <textarea
+              ref={aiTextareaRef}
+              rows={1}
+              value={aiInput}
+              onFocus={() => warmAiBackend(appsScriptUrl)}
+              onChange={(e) => setAiInput(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleParseWithAI();
+                }
+              }}
+              placeholder='Ketik catatan transaksi... (ketik "simpan" atau "batal" untuk aksi cepat)'
+              className="flex-1 min-w-0 rounded-2xl border border-slate-300 bg-white px-3.5 py-2.5 min-h-[44px] max-h-[120px] text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A8A] focus:outline-none resize-none leading-snug"
+            />
+
+            {isParsingAI ? (
+              <button
+                type="button"
+                onClick={handleStopAI}
+                aria-label="Hentikan analisis AI"
+                title="Hentikan analisis"
+                className="w-11 h-11 min-h-[44px] min-w-[44px] rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center transition-colors shrink-0 shadow-xs"
+              >
+                <Square className="w-4 h-4 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleParseWithAI()}
+                disabled={!aiInput.trim()}
+                aria-label="Kirim teks ke Gemini AI"
+                title="Kirim ke Gemini AI"
+                className="w-11 h-11 min-h-[44px] min-w-[44px] rounded-full bg-[#1E3A8A] hover:bg-blue-900 text-white flex items-center justify-center transition-colors disabled:opacity-45 shrink-0 shadow-xs"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </section>
+      </form>
 
       {/* Confirmation Pop-up for Simpan / Batal */}
       {confirmAction && (

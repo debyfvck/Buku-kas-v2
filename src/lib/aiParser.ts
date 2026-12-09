@@ -10,13 +10,45 @@ interface ParseRequest {
   signal?: AbortSignal;
 }
 
+let lastUsedAiApi = '';
+let lastWarmAt = 0;
+
+export function getLastUsedAiApi(): string {
+  return lastUsedAiApi;
+}
+
+export function clearLastUsedAiApi(): void {
+  lastUsedAiApi = '';
+}
+
+export function warmAiBackend(appsScriptUrl?: string): void {
+  const token = getInMemorySessionToken();
+  if (!token) return;
+  const now = Date.now();
+  if (now - lastWarmAt < 25_000) return;
+  lastWarmAt = now;
+
+  void postToAppsScript<{ ok?: boolean }>(appsScriptUrl, {
+    action: 'ping',
+    token,
+  }).catch(() => {
+    // Silent background warm-up; never disrupt UI
+  });
+}
+
 export async function parseTransactionsWithAI(
   payload: ParseRequest,
 ): Promise<ParsedAITransaction[]> {
+  const compactRules = payload.categoryRules.map((r) => ({
+    name: r.name,
+    guide: r.guide ? r.guide.slice(0, 500) : '',
+  }));
+
   const data = await postToAppsScript<{
     ok?: boolean;
     unauthorized?: boolean;
     transactions?: ParsedAITransaction[];
+    usedApi?: string;
     error?: string;
   }>(
     payload.appsScriptUrl,
@@ -24,7 +56,7 @@ export async function parseTransactionsWithAI(
       action: 'parseTransactions',
       token: getInMemorySessionToken(),
       text: payload.text,
-      categoryRules: payload.categoryRules,
+      categoryRules: compactRules,
       referenceDate: payload.referenceDate,
     },
     { signal: payload.signal },
@@ -46,6 +78,9 @@ export async function parseTransactionsWithAI(
     }
     throw new Error(rawErr || 'Gagal memproses teks AI melalui Apps Script.');
   }
+
+  lastUsedAiApi =
+    typeof data.usedApi === 'string' ? data.usedApi.trim() : '';
 
   return Array.isArray(data.transactions) ? data.transactions : [];
 }
